@@ -306,14 +306,28 @@ public class CameraStreamServiceImpl implements CameraStreamService {
         );
 
         try {
-            Process process = new ProcessBuilder(command).start();
-            byte[] bytes = process.getInputStream().readAllBytes();
-            boolean finished = process.waitFor(8, java.util.concurrent.TimeUnit.SECONDS);
+            Process process = new ProcessBuilder(command)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            final byte[][] outHolder = new byte[1][];
+            Thread reader = new Thread(() -> {
+                try {
+                    outHolder[0] = process.getInputStream().readAllBytes();
+                } catch (IOException ignored) {
+                }
+            }, "ffmpeg-snapshot-stdout");
+            reader.setDaemon(true);
+            reader.start();
+
+            boolean finished = process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
             if (!finished) {
                 process.destroyForcibly();
+                reader.join(500);
                 throw new IllegalStateException("FFmpeg snapshot timed out");
             }
-            if (bytes.length == 0) {
+            reader.join(1000);
+            byte[] bytes = outHolder[0];
+            if (bytes == null || bytes.length == 0) {
                 throw new IllegalStateException("FFmpeg captured empty snapshot");
             }
             return bytes;

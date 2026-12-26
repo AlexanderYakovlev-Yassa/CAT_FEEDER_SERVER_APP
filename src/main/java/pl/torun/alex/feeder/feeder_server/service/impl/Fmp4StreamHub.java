@@ -46,16 +46,19 @@ public class Fmp4StreamHub {
             OutputStream clientOut) throws IOException {
 
         String key = cameraName + ":ch" + channel;
+        final Subscriber[] subHolder = new Subscriber[1];
         StreamSession session = sessions.compute(key, (k, existing) -> {
-            if (existing == null || !existing.isAlive()) {
-                StreamSession created = new StreamSession(key, host, channel, user, password);
-                created.start();
-                return created;
+            StreamSession target = (existing == null || !existing.isAlive())
+                    ? new StreamSession(key, host, channel, user, password)
+                    : existing;
+            subHolder[0] = target.subscribe();
+            if (target != existing) {
+                target.start();
             }
-            return existing;
+            return target;
         });
 
-        Subscriber subscriber = session.subscribe();
+        Subscriber subscriber = subHolder[0];
         try {
             if (!session.awaitInit(10, TimeUnit.SECONDS)) {
                 throw new IOException("Timed out waiting for camera fMP4 stream initialization: " + key);
@@ -83,11 +86,18 @@ public class Fmp4StreamHub {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
+            sessions.computeIfPresent(key, (k, current) -> {
+                if (current == session) {
+                    session.unsubscribe(subscriber);
+                    if (session.subscriberCount() == 0) {
+                        session.stop();
+                        return null;
+                    }
+                }
+                return current;
+            });
+            // Ensure subscriber is unsubscribed even if session was already evicted from map
             session.unsubscribe(subscriber);
-            if (session.subscriberCount() == 0) {
-                session.stop();
-                sessions.remove(key, session);
-            }
         }
     }
 
@@ -149,8 +159,9 @@ public class Fmp4StreamHub {
         }
 
         void unsubscribe(Subscriber sub) {
-            subscribers.remove(sub);
-            log.info("Subscriber left {} (remaining: {})", key, subscribers.size());
+            if (subscribers.remove(sub)) {
+                log.info("Subscriber left {} (remaining: {})", key, subscribers.size());
+            }
         }
 
         int subscriberCount() {

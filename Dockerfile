@@ -14,9 +14,9 @@ ARG GIT_COMMIT_TIME=unknown
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
 
-# Copy source code and build
+# Copy source code and build (run all unit tests; skip DB-dependent Spring context test)
 COPY src ./src
-RUN mvn clean package -DskipTests
+RUN mvn clean package -Dtest='!FeederServerApplicationTests'
 
 # Overwrite git.properties with values from build args
 RUN mkdir -p target/classes && \
