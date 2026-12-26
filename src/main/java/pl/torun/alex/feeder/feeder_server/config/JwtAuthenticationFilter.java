@@ -15,10 +15,13 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
+import pl.torun.alex.feeder.feeder_server.entity.AppUser;
+import pl.torun.alex.feeder.feeder_server.repository.AppUserRepository;
 import pl.torun.alex.feeder.feeder_server.service.JwtService;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 @Slf4j
@@ -41,6 +44,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private final AntPathMatcher pathMatcher = new AntPathMatcher();
 
     private final JwtService jwtService;
+    private final AppUserRepository appUserRepository;
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
@@ -56,18 +60,22 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     ) throws ServletException, IOException {
 
         String token = extractTokenFromRequest(request);
-//        log.info("url: {}, method: {}, token present: {}", request.getRequestURI(), request.getMethod(), token != null);
 
         if (token != null && jwtService.validateToken(token)) {
             String username = jwtService.extractUsername(token);
             List<GrantedAuthority> authorities = jwtService.extractAuthorities(token);
 
             if (username != null && SecurityContextHolder.getContext().getAuthentication() == null) {
-                UsernamePasswordAuthenticationToken authToken =
-                        new UsernamePasswordAuthenticationToken(username, null, authorities);
-                authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
-                SecurityContextHolder.getContext().setAuthentication(authToken);
-                log.debug("JWT authentication set for user: {}", username);
+                Optional<AppUser> userOpt = appUserRepository.findByUsername(username);
+                if (userOpt.isEmpty() || userOpt.get().isBlocked()) {
+                    log.warn("Rejected JWT for missing or blocked user: {}", username);
+                } else {
+                    UsernamePasswordAuthenticationToken authToken =
+                            new UsernamePasswordAuthenticationToken(username, null, authorities);
+                    authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                    SecurityContextHolder.getContext().setAuthentication(authToken);
+                    log.debug("JWT authentication set for user: {}", username);
+                }
             }
         }
 

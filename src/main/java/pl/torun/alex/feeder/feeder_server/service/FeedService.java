@@ -11,6 +11,6 @@ public interface FeedService {
      * @param request DTO containing the device serial number and amount in grams
      * @throws java.util.NoSuchElementException if no device with the given serial number exists
      */
-    void feed(FeedRequestDto request);
+    void feed(FeedRequestDto request, String username, boolean canManageAnyFeeder);
 }
 

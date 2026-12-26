@@ -9,7 +9,6 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import pl.torun.alex.feeder.feeder_server.dto.FeederStatusDto;
 import pl.torun.alex.feeder.feeder_server.entity.Device;
 import pl.torun.alex.feeder.feeder_server.repository.DeviceRepository;
-import pl.torun.alex.feeder.feeder_server.service.TelegramNotificationService;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -20,7 +19,6 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -28,9 +26,6 @@ class FeederHealthServiceImplTest {
 
     @Mock
     private DeviceRepository deviceRepository;
-
-    @Mock
-    private TelegramNotificationService telegramNotificationService;
 
     private AtomicReference<Instant> currentTime;
     private FeederHealthServiceImpl service;
@@ -55,8 +50,7 @@ class FeederHealthServiceImplTest {
             }
         };
         service = new FeederHealthServiceImpl(
-                Optional.empty(), deviceRepository, new ObjectMapper(),
-                Optional.of(telegramNotificationService), mutableClock);
+                Optional.empty(), deviceRepository, new ObjectMapper(), mutableClock);
     }
 
     @Test
@@ -78,9 +72,6 @@ class FeederHealthServiceImplTest {
         assertEquals(249200L, dto.getFreeHeap());
         assertEquals(123683L, dto.getUptimeMs());
         assertEquals(currentTime.get(), dto.getLastHeartbeatAt());
-
-        verify(telegramNotificationService, times(1))
-                .notifyFeederStatusChanged(eq("FEED001"), eq(true), anyString());
     }
 
     @Test
@@ -97,8 +88,6 @@ class FeederHealthServiceImplTest {
         assertFalse(dto.isOnline());
         assertEquals("offline", dto.getStatus());
         assertEquals(-48, dto.getRssi());
-        verify(telegramNotificationService, times(1))
-                .notifyFeederStatusChanged(eq("FEED002"), eq(false), eq("Unexpected disconnect (LWT)"));
     }
 
     @Test
@@ -113,8 +102,6 @@ class FeederHealthServiceImplTest {
         FeederStatusDto dto = service.getStatus("FEED001").orElseThrow();
         assertFalse(dto.isOnline());
         assertEquals("offline", dto.getStatus());
-        verify(telegramNotificationService, times(1))
-                .notifyFeederStatusChanged(eq("FEED001"), eq(false), anyString());
     }
 
     @Test
@@ -132,5 +119,16 @@ class FeederHealthServiceImplTest {
         assertTrue(all.get("FEED001").isOnline());
         assertFalse(all.get("FEED002").isOnline());
         assertEquals("unknown", all.get("FEED002").getStatus());
+    }
+
+    @Test
+    void ignoresNonFeederSystemTopics() {
+        when(deviceRepository.findAll()).thenReturn(List.of());
+
+        service.handleStatus("catfeeder/camera/status", "{\"camera\":\"CatCamMaster\",\"status\":\"ONLINE\"}");
+        service.handleStatus("catfeeder/edge_detector/status", "{\"status\":\"ONLINE\"}");
+        service.handleStatus("catfeeder/detector/status", "{\"status\":\"ONLINE\"}");
+
+        assertTrue(service.getAllStatuses().isEmpty());
     }
 }

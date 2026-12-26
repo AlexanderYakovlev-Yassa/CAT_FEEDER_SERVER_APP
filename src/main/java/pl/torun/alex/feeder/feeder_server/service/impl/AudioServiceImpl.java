@@ -128,6 +128,11 @@ public class AudioServiceImpl implements AudioService {
             return;
         }
 
+        boolean allowedBuiltIn = PRESETS.stream().anyMatch(p -> p.getId().equals(presetId));
+        if (!allowedBuiltIn) {
+            throw new IllegalArgumentException("Audio preset not found: " + presetId);
+        }
+
         String resourcePath = "classpath:audio/" + presetId + ".wav";
         Resource resource = resourceLoader.getResource(resourcePath);
         if (!resource.exists()) {

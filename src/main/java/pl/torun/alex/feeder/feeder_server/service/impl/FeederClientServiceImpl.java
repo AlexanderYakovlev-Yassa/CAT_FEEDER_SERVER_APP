@@ -12,16 +12,30 @@ import pl.torun.alex.feeder.feeder_server.service.FeederClientService;
 @Slf4j
 public class FeederClientServiceImpl implements FeederClientService {
 
+    private static final int MIN_FEED_DURATION_MS = 100;
+    private static final int MAX_FEED_DURATION_MS = 30_000;
+
     private final MqttService mqttService;
 
     @Override
     public void sendFeedingCommand(Device device, Integer amountInGrams) {
+        if (amountInGrams == null || amountInGrams < 1 || amountInGrams > 200) {
+            throw new IllegalArgumentException("Invalid feeding amount in grams: " + amountInGrams);
+        }
+        Float consumption = device.getFeedConsumption();
+        if (consumption == null || !Float.isFinite(consumption) || consumption <= 0.0f) {
+            throw new IllegalStateException(
+                    "Device " + device.getSerialNumber() + " has invalid feedConsumption: " + consumption);
+        }
+
         String topic = "catfeeder/" + device.getSerialNumber() + "/command";
         // command: FEED:5000 (for 5 seconds)
-        int durationMs = (int) (amountInGrams / device.getFeedConsumption() * 1000);
+        long rawDurationMs = Math.round((amountInGrams / (double) consumption) * 1000.0);
+        int durationMs = (int) Math.max(MIN_FEED_DURATION_MS, Math.min(MAX_FEED_DURATION_MS, rawDurationMs));
         String payload = String.format("FEED:%d", durationMs);
 
-        log.info("Sending feeding command to device {} - amount: {}g", device.getSerialNumber(), amountInGrams);
+        log.info("Sending feeding command to device {} - amount: {}g ({}ms)",
+                device.getSerialNumber(), amountInGrams, durationMs);
         mqttService.publish(topic, payload, 1, false);
     }
 

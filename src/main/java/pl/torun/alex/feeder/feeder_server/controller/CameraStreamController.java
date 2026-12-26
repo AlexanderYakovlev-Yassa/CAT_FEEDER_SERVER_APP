@@ -255,6 +255,62 @@ public class CameraStreamController {
     }
 
     /**
+     * Streams live fragmented MP4 (H.264 + AAC) directly from the camera via 1-to-N server hub.
+     */
+    @GetMapping(value = "/{name}/live/stream.mp4", produces = "video/mp4")
+    @PreAuthorize("hasAuthority('read-schedule')")
+    public ResponseEntity<org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody> liveFmp4Stream(
+            @PathVariable String name,
+            @RequestParam(defaultValue = "0") int ch,
+            @AuthenticationPrincipal String username) {
+        if (!cameraService.hasAccess(name, username)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        if (ch != 0 && ch != 1) {
+            return ResponseEntity.badRequest().build();
+        }
+        org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody body =
+                outputStream -> cameraStreamService.streamLiveFmp4(name, ch, outputStream);
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("video/mp4"))
+                .header(HttpHeaders.CACHE_CONTROL, "no-cache, no-store, must-revalidate")
+                .header("X-Accel-Buffering", "no")
+                .body(body);
+    }
+
+    /**
+     * Moves the camera PTZ motors by relative step offsets (dx, dy).
+     */
+    @PostMapping("/{name}/ptz/move")
+    @PreAuthorize("hasAuthority('read-schedule')")
+    public ResponseEntity<Void> movePtz(
+            @PathVariable String name,
+            @RequestParam(defaultValue = "0") int dx,
+            @RequestParam(defaultValue = "0") int dy,
+            @AuthenticationPrincipal String username) {
+        if (!cameraService.hasAccess(name, username)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        cameraStreamService.moveCameraPtz(name, dx, dy);
+        return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Returns the camera PTZ motors to the Home preset (preset 0).
+     */
+    @PostMapping("/{name}/ptz/home")
+    @PreAuthorize("hasAuthority('read-schedule')")
+    public ResponseEntity<Void> homePtz(
+            @PathVariable String name,
+            @AuthenticationPrincipal String username) {
+        if (!cameraService.hasAccess(name, username)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        cameraStreamService.homeCameraPtz(name);
+        return ResponseEntity.ok().build();
+    }
+
+    /**
      * Returns detection zones JSON for the camera.
      */
     @GetMapping(value = "/{name}/detection-zones", produces = MediaType.APPLICATION_JSON_VALUE)

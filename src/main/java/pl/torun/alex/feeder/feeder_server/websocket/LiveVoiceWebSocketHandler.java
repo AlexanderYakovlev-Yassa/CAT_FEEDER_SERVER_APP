@@ -2,13 +2,17 @@ package pl.torun.alex.feeder.feeder_server.websocket;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
 import org.springframework.lang.NonNull;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.BinaryMessage;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.BinaryWebSocketHandler;
 import pl.torun.alex.feeder.feeder_server.config.SpeakerProperties;
+import pl.torun.alex.feeder.feeder_server.entity.AppUser;
+import pl.torun.alex.feeder.feeder_server.repository.AppUserRepository;
 import pl.torun.alex.feeder.feeder_server.service.AudioService;
 import pl.torun.alex.feeder.feeder_server.service.JwtService;
 
@@ -17,7 +21,9 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
@@ -28,6 +34,7 @@ public class LiveVoiceWebSocketHandler extends BinaryWebSocketHandler {
     private final SpeakerProperties speakerProperties;
     private final AudioService audioService;
     private final JwtService jwtService;
+    private final AppUserRepository appUserRepository;
 
     private static final String SOCKET_ATTR = "speaker_socket";
     private static final String STREAM_ATTR = "speaker_output_stream";
@@ -43,8 +50,8 @@ public class LiveVoiceWebSocketHandler extends BinaryWebSocketHandler {
             return;
         }
 
-        // Validate JWT token from query string (?token=...)
-        String token = extractToken(session.getUri());
+        // Prefer Authorization: Bearer <token> header; fall back to ?token= for browser WebSocket clients
+        String token = extractToken(session);
         if (token == null || !jwtService.validateToken(token)) {
             log.warn("Unauthorized live voice connection attempt: session {}", session.getId());
             session.close(new CloseStatus(4001, "Unauthorized"));
@@ -52,6 +59,23 @@ public class LiveVoiceWebSocketHandler extends BinaryWebSocketHandler {
         }
 
         String username = jwtService.extractUsername(token);
+        Optional<AppUser> userOpt = appUserRepository.findByUsername(username);
+        if (userOpt.isEmpty() || userOpt.get().isBlocked()) {
+            log.warn("Blocked/unknown user live voice attempt: '{}' (session {})", username, session.getId());
+            session.close(new CloseStatus(4003, "Forbidden"));
+            return;
+        }
+
+        List<GrantedAuthority> authorities = jwtService.extractAuthorities(token);
+        boolean hasPermission = authorities.stream()
+                .map(GrantedAuthority::getAuthority)
+                .anyMatch(a -> "read-feeders".equals(a) || "manage-feeders".equals(a));
+        if (!hasPermission) {
+            log.warn("Insufficient privileges for live voice: user '{}' (session {})", username, session.getId());
+            session.close(new CloseStatus(4003, "Forbidden"));
+            return;
+        }
+
         log.info("Live voice session established for user '{}', session: {}", username, session.getId());
 
         // Connect to Keenetic speaker socket
@@ -134,12 +158,21 @@ public class LiveVoiceWebSocketHandler extends BinaryWebSocketHandler {
         }
     }
 
-    private String extractToken(URI uri) {
+    private String extractToken(WebSocketSession session) {
+        HttpHeaders headers = session.getHandshakeHeaders();
+        String authHeader = headers.getFirst(HttpHeaders.AUTHORIZATION);
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            return authHeader.substring(7).trim();
+        }
+        return extractTokenFromQuery(session.getUri());
+    }
+
+    private String extractTokenFromQuery(URI uri) {
         if (uri == null || uri.getQuery() == null) {
             return null;
         }
         for (String param : uri.getQuery().split("&")) {
-            String[] pair = param.split("=");
+            String[] pair = param.split("=", 2);
             if (pair.length == 2 && "token".equalsIgnoreCase(pair[0])) {
                 return pair[1];
             }

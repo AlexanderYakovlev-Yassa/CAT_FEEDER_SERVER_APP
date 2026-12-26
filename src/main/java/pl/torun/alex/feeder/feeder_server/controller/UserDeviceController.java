@@ -1,10 +1,13 @@
 package pl.torun.alex.feeder.feeder_server.controller;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import pl.torun.alex.feeder.feeder_server.dto.DeviceDto;
+import pl.torun.alex.feeder.feeder_server.repository.AppUserRepository;
 import pl.torun.alex.feeder.feeder_server.service.DeviceService;
 
 import java.net.URI;
@@ -20,12 +23,26 @@ import java.util.List;
 public class UserDeviceController {
 
     private final DeviceService deviceService;
+    private final AppUserRepository appUserRepository;
 
     /** GET /users/{userId}/devices — list all devices for the given user. */
     @GetMapping
     @PreAuthorize("hasAuthority('read-feeders')")
-    public List<DeviceDto> listByUser(@PathVariable Long userId) {
-        return deviceService.findByUserId(userId);
+    public ResponseEntity<List<DeviceDto>> listByUser(
+            @PathVariable Long userId,
+            Authentication authentication) {
+        boolean isAdmin = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(a -> "manage-users".equals(a.getAuthority()) || "manage-feeders".equals(a.getAuthority()));
+        if (!isAdmin) {
+            String username = authentication != null ? authentication.getName() : null;
+            boolean isSelf = username != null && appUserRepository.findByUsername(username)
+                    .map(u -> userId.equals(u.getId()))
+                    .orElse(false);
+            if (!isSelf) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            }
+        }
+        return ResponseEntity.ok(deviceService.findByUserId(userId));
     }
 
     /** POST /users/{userId}/devices — create a new device and assign it to the user. */

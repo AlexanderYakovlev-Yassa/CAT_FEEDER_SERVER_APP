@@ -12,7 +12,6 @@ import pl.torun.alex.feeder.feeder_server.entity.Device;
 import pl.torun.alex.feeder.feeder_server.mqtt.MqttService;
 import pl.torun.alex.feeder.feeder_server.repository.DeviceRepository;
 import pl.torun.alex.feeder.feeder_server.service.FeederHealthService;
-import pl.torun.alex.feeder.feeder_server.service.TelegramNotificationService;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -21,6 +20,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Service
@@ -30,11 +30,11 @@ public class FeederHealthServiceImpl implements FeederHealthService {
     static final String HEARTBEAT_TOPIC_PATTERN = "catfeeder/+/heartbeat";
     static final String STATUS_TOPIC_PATTERN = "catfeeder/+/status";
     static final Duration HEARTBEAT_TIMEOUT = Duration.ofSeconds(150);
+    private static final Set<String> NON_FEEDER_TOPICS = Set.of("camera", "edge_detector", "detector");
 
     private final Optional<MqttService> mqttService;
     private final DeviceRepository deviceRepository;
     private final ObjectMapper objectMapper;
-    private final Optional<TelegramNotificationService> telegramNotificationService;
     private final Clock clock;
     private final ConcurrentHashMap<String, FeederStatusDto> statuses = new ConcurrentHashMap<>();
 
@@ -42,21 +42,18 @@ public class FeederHealthServiceImpl implements FeederHealthService {
     public FeederHealthServiceImpl(
             Optional<MqttService> mqttService,
             DeviceRepository deviceRepository,
-            ObjectMapper objectMapper,
-            Optional<TelegramNotificationService> telegramNotificationService) {
-        this(mqttService, deviceRepository, objectMapper, telegramNotificationService, Clock.systemUTC());
+            ObjectMapper objectMapper) {
+        this(mqttService, deviceRepository, objectMapper, Clock.systemUTC());
     }
 
     FeederHealthServiceImpl(
             Optional<MqttService> mqttService,
             DeviceRepository deviceRepository,
             ObjectMapper objectMapper,
-            Optional<TelegramNotificationService> telegramNotificationService,
             Clock clock) {
         this.mqttService = mqttService;
         this.deviceRepository = deviceRepository;
         this.objectMapper = objectMapper;
-        this.telegramNotificationService = telegramNotificationService;
         this.clock = clock;
     }
 
@@ -99,10 +96,6 @@ public class FeederHealthServiceImpl implements FeederHealthService {
             if (wasOffline) {
                 log.info("Feeder {} is ONLINE (rssi={} dBm, freeHeap={} bytes)",
                         deviceId, updated.getRssi(), updated.getFreeHeap());
-                String detail = updated.getRssi() != null
-                        ? String.format("WiFi RSSI: %d dBm", updated.getRssi())
-                        : "Heartbeat received";
-                telegramNotificationService.ifPresent(tg -> tg.notifyFeederStatusChanged(deviceId, true, detail));
             }
         } catch (Exception e) {
             log.warn("Failed to parse heartbeat payload on {}: {}", topic, e.getMessage());
@@ -139,7 +132,6 @@ public class FeederHealthServiceImpl implements FeederHealthService {
                 if (wasOnline || existing == null) {
                     String reason = json.path("message").asText("LWT/status");
                     log.warn("Feeder {} went OFFLINE: {}", deviceId, reason);
-                    telegramNotificationService.ifPresent(tg -> tg.notifyFeederStatusChanged(deviceId, false, reason));
                 }
                 return;
             }
@@ -159,8 +151,6 @@ public class FeederHealthServiceImpl implements FeederHealthService {
             statuses.put(deviceId, updated);
             if (wasOffline) {
                 log.info("Feeder {} is ONLINE (status={})", deviceId, statusText);
-                telegramNotificationService.ifPresent(
-                        tg -> tg.notifyFeederStatusChanged(deviceId, true, "Статус: " + statusText));
             }
         } catch (Exception e) {
             log.warn("Failed to parse status payload on {}: {}", topic, e.getMessage());
@@ -176,8 +166,6 @@ public class FeederHealthServiceImpl implements FeederHealthService {
                 dto.setStatus("offline");
                 dto.setMotorRunning(false);
                 log.warn("Feeder {} timed out (no heartbeat or status since {})", deviceId, dto.getLastSeenAt());
-                telegramNotificationService.ifPresent(
-                        tg -> tg.notifyFeederStatusChanged(deviceId, false, "Таймаут хартбита (>150 с)"));
             }
         });
     }
@@ -217,16 +205,19 @@ public class FeederHealthServiceImpl implements FeederHealthService {
     }
 
     private String resolveDeviceId(String topic, JsonNode json) {
+        String candidate = null;
         if (json.hasNonNull("device_id")) {
-            return json.get("device_id").asText();
-        }
-        // Fallback: extract {device_id} from "catfeeder/{device_id}/..."
-        if (topic != null) {
+            candidate = json.get("device_id").asText();
+        } else if (topic != null) {
+            // Fallback: extract {device_id} from "catfeeder/{device_id}/..."
             String[] parts = topic.split("/");
             if (parts.length >= 2 && !parts[1].isBlank()) {
-                return parts[1];
+                candidate = parts[1];
             }
         }
-        return null;
+        if (candidate == null || candidate.isBlank() || NON_FEEDER_TOPICS.contains(candidate.toLowerCase())) {
+            return null;
+        }
+        return candidate;
     }
 }

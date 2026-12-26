@@ -14,6 +14,7 @@ import java.util.stream.Collectors;
 public interface CameraMapper {
 
     @Mapping(source = "users", target = "userIds", qualifiedByName = "usersToIds")
+    @Mapping(source = "rtspUrl", target = "rtspUrl", qualifiedByName = "maskRtspCredentials")
     CameraDto toDto(Camera entity);
 
     // Ignore users when converting from DTO to entity — service manages associations
@@ -24,6 +25,12 @@ public interface CameraMapper {
     default Set<Long> usersToIds(Set<AppUser> users) {
         if (users == null) return null;
         return users.stream().map(AppUser::getId).collect(Collectors.toSet());
+    }
+
+    @Named("maskRtspCredentials")
+    default String maskRtspCredentials(String rtspUrl) {
+        if (rtspUrl == null) return null;
+        return rtspUrl.replaceFirst("^(rtsp://)([^/@]+)@", "$1***:***@");
     }
 }
 

@@ -65,6 +65,21 @@ public interface CameraStreamService {
     byte[] captureSnapshot(String cameraName);
 
     /**
+     * Streams a live fragmented MP4 (H.264 + AAC) feed from the camera (1-to-N shared).
+     */
+    void streamLiveFmp4(String cameraName, int channel, java.io.OutputStream outputStream) throws java.io.IOException;
+
+    /**
+     * Moves the camera PTZ motors by relative steps (dx, dy).
+     */
+    void moveCameraPtz(String cameraName, int dx, int dy);
+
+    /**
+     * Returns the camera PTZ motors to the Home preset (preset 0).
+     */
+    void homeCameraPtz(String cameraName);
+
+    /**
      * Gets the JSON string of detection zones for the camera.
      */
     String getDetectionZones(String cameraName);

@@ -1,5 +1,7 @@
 package pl.torun.alex.feeder.feeder_server.service.impl;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -66,6 +68,11 @@ public class CameraStreamServiceImpl implements CameraStreamService {
     private final CameraProperties properties;
     private final CameraRepository cameraRepository;
     private final pl.torun.alex.feeder.feeder_server.mqtt.MqttService mqttService;
+    private final ObjectMapper objectMapper;
+    private final Fmp4StreamHub fmp4StreamHub = new Fmp4StreamHub();
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))
+            .build();
 
     // -------------------------------------------------------------------------
     // HLS playlists
@@ -274,7 +281,7 @@ public class CameraStreamServiceImpl implements CameraStreamService {
         Camera cam = findCamera(cameraName);
         String rtspUrl = cam.getRtspUrl();
 
-        // 1. Сначала пробуем прямой HTTP-снимок с ONVIF порта 8899 (мгновенно, без создания лишних RTSP-сессий)
+        // 1. Сначала пробуем прямой HTTP-снимок (мгновенно, без создания лишних RTSP-сессий)
         byte[] httpSnap = tryHttpSnapshot(rtspUrl);
         if (httpSnap != null && httpSnap.length > 0) {
             log.debug("Captured camera snapshot for '{}' via direct HTTP", cameraName);
@@ -282,7 +289,7 @@ public class CameraStreamServiceImpl implements CameraStreamService {
         }
 
         // 2. Fallback: FFmpeg по субпотоку RTSP
-        String snapshotRtsp = rtspUrl.contains("/live/ch0") ? rtspUrl.replace("/live/ch0", "/live/ch1") : rtspUrl;
+        String snapshotRtsp = rtspUrl.contains("/ch0") ? rtspUrl.replace("/ch0", "/ch1") : rtspUrl;
 
         List<String> command = List.of(
                 properties.getFfmpegPath(),
@@ -326,31 +333,96 @@ public class CameraStreamServiceImpl implements CameraStreamService {
             String pass = m.group(2);
             String host = m.group(3);
 
-            // Cinnado / Tuya IP-камеры отдают мгновенный JPEG по порту 8899
-            URI uri = URI.create("http://" + host + ":8899/api/v1/snap.cgi?chn=1");
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(2))
-                    .build();
+            // Thingino (/x/ch1.jpg) и fallback для стоковых Cinnado / Tuya (:8899)
+            List<String> candidateUrls = List.of(
+                    "http://" + host + "/x/ch1.jpg",
+                    "http://" + host + ":8899/api/v1/snap.cgi?chn=1"
+            );
 
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                    .uri(uri)
-                    .timeout(Duration.ofSeconds(3))
-                    .GET();
+            for (String candidateUrl : candidateUrls) {
+                try {
+                    HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                            .uri(URI.create(candidateUrl))
+                            .timeout(Duration.ofSeconds(3))
+                            .GET();
 
-            if (user != null && pass != null) {
-                String auth = Base64.getEncoder().encodeToString(
-                        (user + ":" + pass).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                reqBuilder.header("Authorization", "Basic " + auth);
-            }
+                    if (user != null && pass != null) {
+                        String auth = Base64.getEncoder().encodeToString(
+                                (user + ":" + pass).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        reqBuilder.header("Authorization", "Basic " + auth);
+                    }
 
-            HttpResponse<byte[]> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray());
-            if (response.statusCode() == 200 && response.body() != null && response.body().length > 100) {
-                return response.body();
+                    HttpResponse<byte[]> response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray());
+                    if (response.statusCode() == 200 && response.body() != null && response.body().length > 100) {
+                        return response.body();
+                    }
+                } catch (Exception ignored) {
+                    // Пробуем следующий URL
+                }
             }
         } catch (Exception e) {
             log.debug("Direct HTTP snapshot attempt failed: {}", e.getMessage());
         }
         return null;
+    }
+
+    private record CameraEndpoint(String host, String user, String password) {}
+
+    private CameraEndpoint resolveCameraEndpoint(String cameraName) {
+        Camera cam = findCamera(cameraName);
+        String rtspUrl = cam.getRtspUrl();
+        if (rtspUrl == null || rtspUrl.isBlank()) {
+            throw new IllegalStateException("Camera '" + cameraName + "' has no RTSP URL configured");
+        }
+        Matcher m = RTSP_URL_PATTERN.matcher(rtspUrl);
+        if (!m.matches()) {
+            throw new IllegalStateException("Invalid RTSP URL format for camera '" + cameraName + "'");
+        }
+        return new CameraEndpoint(m.group(3), m.group(1), m.group(2));
+    }
+
+    @Override
+    public void streamLiveFmp4(String cameraName, int channel, java.io.OutputStream outputStream) throws IOException {
+        if (channel != 0 && channel != 1) {
+            throw new IllegalArgumentException("Unsupported camera channel: " + channel);
+        }
+        CameraEndpoint ep = resolveCameraEndpoint(cameraName);
+        fmp4StreamHub.streamToClient(cameraName, channel, ep.host(), ep.user(), ep.password(), outputStream);
+    }
+
+    @Override
+    public void moveCameraPtz(String cameraName, int dx, int dy) {
+        int clampedDx = Math.max(-1000, Math.min(1000, dx));
+        int clampedDy = Math.max(-500, Math.min(500, dy));
+        sendCameraMotorCommand(cameraName, "d=g&x=" + clampedDx + "&y=" + clampedDy);
+    }
+
+    @Override
+    public void homeCameraPtz(String cameraName) {
+        sendCameraMotorCommand(cameraName, "d=pr&n=0");
+    }
+
+    private void sendCameraMotorCommand(String cameraName, String query) {
+        CameraEndpoint ep = resolveCameraEndpoint(cameraName);
+        String url = "http://" + ep.host() + "/x/json-motor.cgi?" + query;
+        try {
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(3))
+                    .GET();
+            if (ep.user() != null && ep.password() != null) {
+                String auth = Base64.getEncoder().encodeToString(
+                        (ep.user() + ":" + ep.password()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                reqBuilder.header("Authorization", "Basic " + auth);
+            }
+            HttpResponse<String> response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new IllegalStateException("Camera motor API returned HTTP " + response.statusCode());
+            }
+        } catch (Exception e) {
+            log.warn("PTZ command '{}' failed for camera '{}': {}", query, cameraName, e.getMessage());
+            throw new RuntimeException("PTZ command failed: " + e.getMessage(), e);
+        }
     }
 
     @Override
@@ -361,13 +433,29 @@ public class CameraStreamServiceImpl implements CameraStreamService {
 
     @Override
     public void updateDetectionZones(String cameraName, String zonesJson) {
+        JsonNode parsedZones;
+        try {
+            parsedZones = objectMapper.readTree(zonesJson);
+            if (parsedZones == null || !parsedZones.isArray()) {
+                throw new IllegalArgumentException("Detection zones must be a JSON array");
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid detection zones JSON", e);
+        }
+
         Camera cam = findCamera(cameraName);
-        cam.setDetectionZones(zonesJson);
+        String canonicalZones = parsedZones.toString();
+        cam.setDetectionZones(canonicalZones);
         cameraRepository.save(cam);
 
         try {
             String topic = "catfeeder/camera/zones/update";
-            String payload = "{\"camera\":\"" + cameraName + "\",\"zones\":" + zonesJson + "}";
+            String payload = objectMapper.writeValueAsString(Map.of(
+                    "camera", cameraName,
+                    "zones", parsedZones
+            ));
             mqttService.publish(topic, payload, 1, false);
             log.info("Published updated detection zones for camera '{}' to MQTT topic '{}'", cameraName, topic);
         } catch (Exception e) {

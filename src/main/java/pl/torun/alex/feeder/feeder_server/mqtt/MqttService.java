@@ -18,16 +18,29 @@ import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @ConditionalOnProperty(prefix = "mqtt", name = "enabled", havingValue = "true")
 public class MqttService implements MqttCallbackExtended {
 
     private static final Logger logger = LoggerFactory.getLogger(MqttService.class);
+    private static final long INITIAL_CONNECT_RETRY_SECONDS = 10L;
 
     private final MqttProperties properties;
     private final Map<String, IMqttMessageListener> subscriptions = new ConcurrentHashMap<>();
-    private MqttClient client;
+    private final Object connectLock = new Object();
+    private final ScheduledExecutorService retryExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "mqtt-connect-retry");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private volatile MqttClient client;
+    private volatile MqttConnectOptions connectOptions;
+    private volatile boolean stopping = false;
 
     public MqttService(MqttProperties properties) {
         this.properties = properties;
@@ -38,16 +51,12 @@ public class MqttService implements MqttCallbackExtended {
         try {
             logger.info("Starting MQTT client connecting to {}", properties.getBroker());
 
-            // Check for custom persistence directory from environment variable
             String persistenceDir = System.getenv("MQTT_PERSISTENCE_DIR");
-
             if (persistenceDir != null && !persistenceDir.isBlank()) {
-                // Use file persistence with custom directory
                 logger.info("Using file persistence at directory: {}", persistenceDir);
                 MqttDefaultFilePersistence persistence = new MqttDefaultFilePersistence(persistenceDir);
                 client = new MqttClient(properties.getBroker(), properties.getClientId(), persistence);
             } else {
-                // Fallback to memory persistence if directory not set
                 logger.info("Using memory persistence (no MQTT_PERSISTENCE_DIR set)");
                 client = new MqttClient(properties.getBroker(), properties.getClientId(), new MemoryPersistence());
             }
@@ -66,25 +75,54 @@ public class MqttService implements MqttCallbackExtended {
             opts.setKeepAliveInterval(60);       // send PINGREQ every 60s to keep connection alive
             opts.setConnectionTimeout(30);       // wait up to 30s for broker to respond
             opts.setMaxReconnectDelay(30_000);   // cap reconnect back-off at 30s
+            connectOptions = opts;
             client.setCallback(this);
-            client.connect(opts);
-            logger.info("MQTT client connected with clientId={}", properties.getClientId());
+
+            tryInitialConnect();
         } catch (MqttException e) {
-            logger.error("Failed to start MQTT client: {}", e.getMessage(), e);
+            logger.error("Failed to initialize MQTT client: {}", e.getMessage(), e);
+        }
+    }
+
+    private void tryInitialConnect() {
+        synchronized (connectLock) {
+            if (stopping || client == null || client.isConnected()) {
+                return;
+            }
+            try {
+                client.connect(connectOptions);
+                logger.info("MQTT client connected with clientId={}", properties.getClientId());
+            } catch (MqttException e) {
+                logger.warn("Initial MQTT connect failed ({}), retrying in {}s...",
+                        e.getMessage(), INITIAL_CONNECT_RETRY_SECONDS);
+                if (!stopping) {
+                    retryExecutor.schedule(this::tryInitialConnect, INITIAL_CONNECT_RETRY_SECONDS, TimeUnit.SECONDS);
+                }
+            }
         }
     }
 
     @PreDestroy
     public void stop() {
-        if (client != null && client.isConnected()) {
-            try {
-                client.disconnect();
-                client.close();
-                logger.info("MQTT client disconnected");
-            } catch (MqttException e) {
-                logger.warn("Error while disconnecting MQTT client: {}", e.getMessage(), e);
+        stopping = true;
+        retryExecutor.shutdownNow();
+        synchronized (connectLock) {
+            if (client != null) {
+                try {
+                    if (client.isConnected()) {
+                        client.disconnect();
+                    }
+                    client.close();
+                    logger.info("MQTT client disconnected");
+                } catch (MqttException e) {
+                    logger.warn("Error while disconnecting MQTT client: {}", e.getMessage(), e);
+                }
             }
         }
+    }
+
+    public boolean isConnected() {
+        return client != null && client.isConnected();
     }
 
     public void publish(String topic, String payload, int qos, boolean retained) {

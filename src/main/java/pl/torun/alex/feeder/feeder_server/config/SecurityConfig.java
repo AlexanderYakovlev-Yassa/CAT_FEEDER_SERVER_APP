@@ -25,6 +25,7 @@ public class SecurityConfig {
 
     private final AppUserDetailsService appUserDetailsService;
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private final MetricsScrapeAuthFilter metricsScrapeAuthFilter;
 
     @Bean
     public PasswordEncoder passwordEncoder() {
@@ -54,12 +55,14 @@ public class SecurityConfig {
                         .requestMatchers("/audio/live-voice").permitAll()
                         .requestMatchers("/auth/login").permitAll()
                         .requestMatchers("/actuator/health", "/actuator/info").permitAll()
+                        .requestMatchers("/actuator/prometheus").hasAnyAuthority("read-metrics", "manage-users")
                         .requestMatchers("/version", "/version/history").permitAll()
                         .requestMatchers("/build-info").permitAll()
                         .anyRequest().authenticated()
                 )
                 .authenticationProvider(authenticationProvider())
-                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(metricsScrapeAuthFilter, JwtAuthenticationFilter.class);
 
         return http.build();
     }
