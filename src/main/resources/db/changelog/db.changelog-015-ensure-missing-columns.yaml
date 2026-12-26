@@ -1,0 +1,37 @@
+databaseChangeLog:
+  - changeSet:
+      id: 015-ensure-app-user-username
+      author: alex
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - columnExists:
+                tableName: app_user
+                columnName: username
+      changes:
+        - addColumn:
+            tableName: app_user
+            columns:
+              - column:
+                  name: username
+                  type: varchar(255)
+                  constraints:
+                    nullable: false
+                    unique: true
+
+  - changeSet:
+      id: 015-ensure-device-feed-consumption
+      author: alex
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - columnExists:
+                tableName: device
+                columnName: feed_consumption
+      changes:
+        - addColumn:
+            tableName: device
+            columns:
+              - column:
+                  name: feed_consumption
+                  type: real

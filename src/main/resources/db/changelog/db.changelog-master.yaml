@@ -35,3 +35,6 @@ databaseChangeLog:
   - include:
       file: db.changelog-012-add-camera-detection-zones.yaml
       relativeToChangelogFile: true
+  - include:
+      file: db.changelog-015-ensure-missing-columns.yaml
+      relativeToChangelogFile: true

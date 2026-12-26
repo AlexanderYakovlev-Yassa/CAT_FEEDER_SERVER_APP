@@ -15,9 +15,11 @@ import pl.torun.alex.feeder.feeder_server.service.AudioService;
 import java.io.*;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
@@ -82,8 +84,9 @@ public class AudioServiceImpl implements AudioService {
     public List<AudioPresetDto> getPresets() {
         List<AudioPresetDto> all = new ArrayList<>(PRESETS);
         try {
-            List<CustomAudio> customAudios = customAudioRepository.findAllByOrderByCreatedAtDesc();
-            for (CustomAudio c : customAudios) {
+            List<CustomAudioRepository.CustomAudioMetadata> customAudios =
+                    customAudioRepository.findAllMetadataByOrderByCreatedAtDesc();
+            for (CustomAudioRepository.CustomAudioMetadata c : customAudios) {
                 all.add(AudioPresetDto.builder()
                         .id("custom_" + c.getId())
                         .name(c.getName())
@@ -255,8 +258,25 @@ public class AudioServiceImpl implements AudioService {
                 } catch (Exception e) {
                     log.debug("FFmpeg stdin closed: {}", e.getMessage());
                 }
-            });
+            }, "ffmpeg-audio-stdin");
+            writerThread.setDaemon(true);
             writerThread.start();
+
+            ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+            Thread stderrThread = new Thread(() -> {
+                try (InputStream es = process.getErrorStream()) {
+                    byte[] buf = new byte[1024];
+                    int r;
+                    while ((r = es.read(buf)) != -1) {
+                        if (stderrBuf.size() < 8192) {
+                            stderrBuf.write(buf, 0, r);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }, "ffmpeg-audio-stderr");
+            stderrThread.setDaemon(true);
+            stderrThread.start();
 
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             try (InputStream is = process.getInputStream()) {
@@ -267,8 +287,19 @@ public class AudioServiceImpl implements AudioService {
                 }
             }
 
-            process.waitFor();
+            boolean finished = process.waitFor(30, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                throw new IllegalStateException("FFmpeg audio transcoding timed out after 30s");
+            }
             writerThread.join(1000);
+            stderrThread.join(1000);
+
+            if (process.exitValue() != 0) {
+                String errText = stderrBuf.toString(StandardCharsets.UTF_8).trim();
+                throw new IllegalStateException("FFmpeg exited with code " + process.exitValue()
+                        + (errText.isEmpty() ? "" : ": " + errText));
+            }
 
             byte[] result = baos.toByteArray();
             if (result.length == 0) {

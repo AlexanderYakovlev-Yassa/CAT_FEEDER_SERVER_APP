@@ -2,6 +2,7 @@ databaseChangeLog:
   - changeSet:
       id: 001-create-app-user
       author: auto
+      validCheckSum: "9:eaa42aacd77e3a1ebb1fe7c5e571c92d"
       changes:
         - createTable:
             tableName: app_user
@@ -13,12 +14,7 @@ databaseChangeLog:
                     primaryKey: true
                     nullable: false
               - column:
-                  name: name
-                  type: varchar(255)
-                  constraints:
-                    nullable: false
                   name: password
                   type: varchar(255)
                   constraints:
                     nullable: false
-
