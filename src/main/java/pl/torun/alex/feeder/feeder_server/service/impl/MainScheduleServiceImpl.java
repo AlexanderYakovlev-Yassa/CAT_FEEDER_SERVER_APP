@@ -1,12 +1,14 @@
 package pl.torun.alex.feeder.feeder_server.service.impl;
 
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import pl.torun.alex.feeder.feeder_server.entity.DailyScheduler;
 import pl.torun.alex.feeder.feeder_server.entity.Device;
 import pl.torun.alex.feeder.feeder_server.entity.FeedingMetadata;
@@ -20,14 +22,14 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class MainScheduleServiceImpl implements MainScheduleService {
 
@@ -47,60 +49,112 @@ public class MainScheduleServiceImpl implements MainScheduleService {
      * dependency here — the full service layer is not needed.
      */
     private final DeviceSuspensionRepository deviceSuspensionRepository;
+    private final TransactionTemplate readOnlyTxTemplate;
+    private final ZoneId scheduleZone;
 
-    private final Map<Long, DailyScheduler> schedulerServiceMap = new HashMap<>();
-    private final Map<String, ScheduledFuture<?>> scheduledTasks = new HashMap<>();
+    private final Object scheduleLock = new Object();
+    private final Map<Long, DailyScheduler> schedulerServiceMap = new ConcurrentHashMap<>();
+    private final Map<String, ScheduledFuture<?>> scheduledTasks = new ConcurrentHashMap<>();
+
+    @Autowired
+    public MainScheduleServiceImpl(
+            DeviceRepository deviceRepository,
+            DailySchedulerRepository dailySchedulerRepository,
+            FeederClientService feederClientService,
+            ThreadPoolTaskScheduler taskScheduler,
+            DeviceSuspensionRepository deviceSuspensionRepository,
+            PlatformTransactionManager transactionManager,
+            @Value("${app.timezone:Europe/Warsaw}") String timezone
+    ) {
+        this.deviceRepository = deviceRepository;
+        this.dailySchedulerRepository = dailySchedulerRepository;
+        this.feederClientService = feederClientService;
+        this.taskScheduler = taskScheduler;
+        this.deviceSuspensionRepository = deviceSuspensionRepository;
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.setReadOnly(true);
+        this.readOnlyTxTemplate = tx;
+        this.scheduleZone = ZoneId.of(timezone);
+    }
+
+    MainScheduleServiceImpl(
+            DeviceRepository deviceRepository,
+            DailySchedulerRepository dailySchedulerRepository,
+            FeederClientService feederClientService,
+            ThreadPoolTaskScheduler taskScheduler,
+            DeviceSuspensionRepository deviceSuspensionRepository,
+            ZoneId scheduleZone
+    ) {
+        this.deviceRepository = deviceRepository;
+        this.dailySchedulerRepository = dailySchedulerRepository;
+        this.feederClientService = feederClientService;
+        this.taskScheduler = taskScheduler;
+        this.deviceSuspensionRepository = deviceSuspensionRepository;
+        this.readOnlyTxTemplate = null;
+        this.scheduleZone = scheduleZone;
+    }
 
     @Override
     @PostConstruct
     public void init() {
-        log.info("Initializing feeding schedules...");
-        loadAndScheduleAll();
+        log.info("Initializing feeding schedules (timezone={})...", scheduleZone);
+        synchronized (scheduleLock) {
+            loadAndScheduleAll();
+        }
     }
 
     @Override
     public void reschedule() {
         log.info("Rescheduling all feedings due to schedule change...");
-        cancelAllScheduledTasks();
-        loadAndScheduleAll();
+        synchronized (scheduleLock) {
+            cancelAllScheduledTasks();
+            loadAndScheduleAll();
+        }
     }
 
-    @Scheduled(cron = "0 0 0 * * ?") // Run at midnight every day
+    @Scheduled(cron = "0 0 0 * * ?", zone = "${app.timezone:Europe/Warsaw}")
     public void rescheduleDaily() {
-        log.info("Rescheduling all feedings for new day...");
-        cancelAllScheduledTasks();
-        loadAndScheduleAll();
+        log.info("Rescheduling all feedings for new day (timezone={})...", scheduleZone);
+        synchronized (scheduleLock) {
+            cancelAllScheduledTasks();
+            loadAndScheduleAll();
+        }
     }
 
-    @Transactional(readOnly = true)
     public void loadAndScheduleAll() {
+        Runnable action = this::loadAndScheduleAllInternal;
+        if (readOnlyTxTemplate != null) {
+            readOnlyTxTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
+    }
+
+    private void loadAndScheduleAllInternal() {
         schedulerServiceMap.clear();
 
         List<Device> devices = deviceRepository.findAll();
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(scheduleZone);
 
         for (Device device : devices) {
             Optional<DailyScheduler> schedulerOptional = dailySchedulerRepository.findByDeviceAndActiveTrue(device);
             if (schedulerOptional.isPresent()) {
                 DailyScheduler scheduler = schedulerOptional.get();
 
-                System.out.println("Found active scheduler for device: " + device.getName());
-                System.out.println("Feeding metadata: " + scheduler.getFeedingMetadata());
+                // Eagerly copy feedingMetadata within the read-only transaction
+                List<FeedingMetadata> feedingMetadata = scheduler.getFeedingMetadata() != null
+                        ? new ArrayList<>(scheduler.getFeedingMetadata())
+                        : List.of();
 
-                // Eagerly initialize the feedingMetadata collection within transaction
-                List<FeedingMetadata> feedingMetadata = scheduler.getFeedingMetadata();
-
-                if (feedingMetadata == null || feedingMetadata.isEmpty()) {
+                if (feedingMetadata.isEmpty()) {
                     log.warn("No feeding times configured for device: {}", device.getName());
                     continue;
                 }
 
-                // Store scheduler for later use
                 schedulerServiceMap.put(device.getId(), scheduler);
                 log.info("Loaded scheduler for device: {} with {} feeding times",
-                    device.getName(), feedingMetadata.size());
+                        device.getName(), feedingMetadata.size());
 
-                // Schedule each feeding task
                 for (FeedingMetadata metadata : feedingMetadata) {
                     scheduleFeedingTask(device, metadata, today);
                 }
@@ -115,26 +169,28 @@ public class MainScheduleServiceImpl implements MainScheduleService {
 
     private void scheduleFeedingTask(Device device, FeedingMetadata metadata, LocalDate date) {
         LocalDateTime scheduledDateTime = LocalDateTime.of(date, metadata.getFeedingTime());
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = LocalDateTime.now(scheduleZone);
 
         // Only schedule if the time hasn't passed yet today
         if (scheduledDateTime.isAfter(now)) {
-            var scheduledInstant = scheduledDateTime.atZone(ZoneId.systemDefault()).toInstant();
+            Instant scheduledInstant = scheduledDateTime.atZone(scheduleZone).toInstant();
 
             String taskKey = device.getId() + ":" + metadata.getFeedingTime();
 
             ScheduledFuture<?> scheduledTask = taskScheduler.schedule(
-                () -> executeFeedingTask(device, metadata, scheduledInstant),
-                scheduledInstant
+                    () -> executeFeedingTask(device, metadata, scheduledInstant),
+                    scheduledInstant
             );
 
-            scheduledTasks.put(taskKey, scheduledTask);
+            if (scheduledTask != null) {
+                scheduledTasks.put(taskKey, scheduledTask);
+            }
 
-            log.info("Scheduled feeding for device '{}' at {} for {}g",
-                device.getName(), metadata.getFeedingTime(), metadata.getAmountInGrams());
+            log.info("Scheduled feeding for device '{}' at {} ({}) for {}g",
+                    device.getName(), metadata.getFeedingTime(), scheduleZone, metadata.getAmountInGrams());
         } else {
             log.debug("Skipping past feeding time {} for device '{}'",
-                metadata.getFeedingTime(), device.getName());
+                    metadata.getFeedingTime(), device.getName());
         }
     }
 
@@ -147,16 +203,19 @@ public class MainScheduleServiceImpl implements MainScheduleService {
             // circular bean dependency (MainScheduleService ↔ DeviceSuspensionService).
             if (deviceSuspensionRepository.existsActiveSuspension(device.getId(), scheduledTime)) {
                 log.warn("Skipping feeding for device '{}' – device is currently suspended at scheduled time {}.",
-                    device.getName(), scheduledTime);
+                        device.getName(), scheduledTime);
                 return;
             }
 
+            // Refresh device from DB so recent calibration updates are always respected
+            Device effectiveDevice = deviceRepository.findById(device.getId()).orElse(device);
+
             log.info("Executing scheduled feeding for device '{}' - amount: {}g",
-                device.getName(), metadata.getAmountInGrams());
-            feederClientService.sendFeedingCommand(device, metadata.getAmountInGrams());
+                    effectiveDevice.getName(), metadata.getAmountInGrams());
+            feederClientService.sendFeedingCommand(effectiveDevice, metadata.getAmountInGrams());
         } catch (Exception e) {
             log.error("Error executing feeding task for device '{}': {}",
-                device.getName(), e.getMessage(), e);
+                    device.getName(), e.getMessage(), e);
         }
     }
 

@@ -6,6 +6,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import pl.torun.alex.feeder.feeder_server.calibration.CalibrationAttempt;
 import pl.torun.alex.feeder.feeder_server.calibration.CalibrationSession;
 import pl.torun.alex.feeder.feeder_server.calibration.CalibrationStatus;
@@ -14,6 +16,7 @@ import pl.torun.alex.feeder.feeder_server.entity.Device;
 import pl.torun.alex.feeder.feeder_server.repository.DeviceRepository;
 import pl.torun.alex.feeder.feeder_server.service.CalibrationService;
 import pl.torun.alex.feeder.feeder_server.service.FeederClientService;
+import pl.torun.alex.feeder.feeder_server.service.MainScheduleService;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -28,6 +31,7 @@ public class CalibrationServiceImpl implements CalibrationService {
 
     private final DeviceRepository deviceRepository;
     private final FeederClientService feederClientService;
+    private final MainScheduleService mainScheduleService;
 
     @Value("${calibration.duration-ms:2000}")
     private int calibrationDurationMs;
@@ -161,12 +165,27 @@ public class CalibrationServiceImpl implements CalibrationService {
         requireStatus(session, CalibrationStatus.AWAITING_CONFIRMATION);
 
         if (Boolean.TRUE.equals(request.getAccept())) {
+            Float calculated = session.getCalculatedFeedConsumption();
+            if (calculated == null || calculated <= 0f || Float.isNaN(calculated) || Float.isInfinite(calculated)) {
+                throw new IllegalStateException("Calculated feedConsumption must be > 0 g/s");
+            }
             Device device = findDevice(session.getDeviceSerialNumber());
-            device.setFeedConsumption(session.getCalculatedFeedConsumption());
+            device.setFeedConsumption(calculated);
             deviceRepository.save(device);
             session.setStatus(CalibrationStatus.ACCEPTED);
             log.info("Session {} accepted – device {} feedConsumption updated to {}g/s",
-                    session.getId(), device.getSerialNumber(), session.getCalculatedFeedConsumption());
+                    session.getId(), device.getSerialNumber(), calculated);
+
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        mainScheduleService.reschedule();
+                    }
+                });
+            } else {
+                mainScheduleService.reschedule();
+            }
         } else {
             session.setStatus(CalibrationStatus.DECLINED);
             log.info("Session {} declined by user", session.getId());
