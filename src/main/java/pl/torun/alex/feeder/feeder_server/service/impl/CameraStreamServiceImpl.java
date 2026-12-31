@@ -2,10 +2,14 @@ package pl.torun.alex.feeder.feeder_server.service.impl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import pl.torun.alex.feeder.feeder_server.config.CameraProperties;
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightDto;
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightUpdateDto;
 import pl.torun.alex.feeder.feeder_server.entity.Camera;
 import pl.torun.alex.feeder.feeder_server.repository.CameraRepository;
 import pl.torun.alex.feeder.feeder_server.dto.RecordingDayDto;
@@ -17,6 +21,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -26,7 +31,9 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,7 +58,6 @@ import java.util.stream.Stream;
  * window, as a closed HLS VOD playlist ({@code #EXT-X-ENDLIST}).
  */
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class CameraStreamServiceImpl implements CameraStreamService {
 
@@ -70,9 +76,30 @@ public class CameraStreamServiceImpl implements CameraStreamService {
     private final pl.torun.alex.feeder.feeder_server.mqtt.MqttService mqttService;
     private final ObjectMapper objectMapper;
     private final Fmp4StreamHub fmp4StreamHub = new Fmp4StreamHub();
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2))
-            .build();
+    private final HttpClient httpClient;
+
+    @Autowired
+    public CameraStreamServiceImpl(
+            CameraProperties properties,
+            CameraRepository cameraRepository,
+            pl.torun.alex.feeder.feeder_server.mqtt.MqttService mqttService,
+            ObjectMapper objectMapper) {
+        this(properties, cameraRepository, mqttService, objectMapper,
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build());
+    }
+
+    CameraStreamServiceImpl(
+            CameraProperties properties,
+            CameraRepository cameraRepository,
+            pl.torun.alex.feeder.feeder_server.mqtt.MqttService mqttService,
+            ObjectMapper objectMapper,
+            HttpClient httpClient) {
+        this.properties = properties;
+        this.cameraRepository = cameraRepository;
+        this.mqttService = mqttService;
+        this.objectMapper = objectMapper;
+        this.httpClient = httpClient;
+    }
 
     // -------------------------------------------------------------------------
     // HLS playlists
@@ -475,6 +502,167 @@ public class CameraStreamServiceImpl implements CameraStreamService {
         } catch (Exception e) {
             log.warn("Failed to publish updated zones to MQTT: {}", e.getMessage());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Day/Night (Thingino daynightd)
+    // -------------------------------------------------------------------------
+
+    @Override
+    public CameraDayNightDto getCameraDayNight(String cameraName) {
+        CameraEndpoint ep = resolveCameraEndpoint(cameraName);
+        JsonNode config = fetchThinginoJson(ep, "/x/json-config-daynight.cgi");
+        if (config == null || config.isEmpty()) {
+            return CameraDayNightDto.builder()
+                    .mode("auto")
+                    .nightThreshold(15)
+                    .dayThreshold(30)
+                    .online(false)
+                    .build();
+        }
+        JsonNode sensors = fetchThinginoJson(ep, "/x/json-daynight-sensors.cgi");
+        return buildDayNightDto(config, sensors);
+    }
+
+    @Override
+    public CameraDayNightDto updateCameraDayNight(String cameraName, CameraDayNightUpdateDto request) {
+        if (request == null || request.getMode() == null || request.getMode().isBlank()) {
+            throw new IllegalArgumentException("Day/night mode is required (auto, day, or night)");
+        }
+        String normalizedMode = request.getMode().trim().toLowerCase(Locale.ROOT);
+        if (!"auto".equals(normalizedMode) && !"day".equals(normalizedMode) && !"night".equals(normalizedMode)) {
+            throw new IllegalArgumentException("Unsupported day/night mode: " + request.getMode());
+        }
+
+        Integer nightThreshold = request.getNightThreshold();
+        Integer dayThreshold = request.getDayThreshold();
+        if (nightThreshold != null && (nightThreshold < 0 || nightThreshold > 100)) {
+            throw new IllegalArgumentException("nightThreshold must be between 0 and 100");
+        }
+        if (dayThreshold != null && (dayThreshold < 0 || dayThreshold > 100)) {
+            throw new IllegalArgumentException("dayThreshold must be between 0 and 100");
+        }
+        if (nightThreshold != null && dayThreshold != null && nightThreshold >= dayThreshold) {
+            throw new IllegalArgumentException("nightThreshold must be less than dayThreshold");
+        }
+
+        CameraEndpoint ep = resolveCameraEndpoint(cameraName);
+        Map<String, Object> daynightPatch = new LinkedHashMap<>();
+        daynightPatch.put("enabled", true);
+        daynightPatch.put("force_mode", "auto".equals(normalizedMode) ? "" : normalizedMode);
+        if (nightThreshold != null) {
+            daynightPatch.put("night_threshold", nightThreshold);
+        }
+        if (dayThreshold != null) {
+            daynightPatch.put("day_threshold", dayThreshold);
+        }
+
+        String url = "http://" + ep.host() + "/x/json-config-daynight.cgi";
+        try {
+            String body = objectMapper.writeValueAsString(Map.of("daynight", daynightPatch));
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+            applyBasicAuth(reqBuilder, ep);
+
+            HttpResponse<String> response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "Camera day/night API returned HTTP " + response.statusCode());
+            }
+            JsonNode updatedConfig = objectMapper.readTree(response.body());
+            if (updatedConfig == null || updatedConfig.has("error")) {
+                String errMsg = updatedConfig != null ? updatedConfig.path("error").toString() : "empty response";
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "Camera day/night update failed: " + errMsg);
+            }
+
+            JsonNode sensors = fetchThinginoJson(ep, "/x/json-daynight-sensors.cgi");
+            log.info("Updated day/night settings for camera '{}': mode={}, nightThreshold={}, dayThreshold={}",
+                    cameraName, normalizedMode, nightThreshold, dayThreshold);
+            CameraDayNightDto dto = buildDayNightDto(updatedConfig, sensors);
+            if ("day".equals(normalizedMode) || "night".equals(normalizedMode)) {
+                dto.setCurrentMode(normalizedMode);
+            }
+            return dto;
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Camera day/night request interrupted");
+        } catch (Exception e) {
+            log.warn("Day/night update failed for camera '{}': {}", cameraName, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                    "Camera day/night update failed: " + e.getMessage());
+        }
+    }
+
+    private JsonNode fetchThinginoJson(CameraEndpoint ep, String path) {
+        String url = "http://" + ep.host() + path;
+        try {
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(3))
+                    .GET();
+            applyBasicAuth(reqBuilder, ep);
+
+            HttpResponse<String> response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() >= 200 && response.statusCode() < 300
+                    && response.body() != null && !response.body().isBlank()) {
+                return objectMapper.readTree(response.body());
+            }
+            log.debug("Thingino endpoint '{}' returned HTTP {}", url, response.statusCode());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.debug("Failed to fetch Thingino endpoint '{}': {}", url, e.getMessage());
+        }
+        return null;
+    }
+
+    private void applyBasicAuth(HttpRequest.Builder reqBuilder, CameraEndpoint ep) {
+        if (ep.user() != null && ep.password() != null) {
+            String auth = Base64.getEncoder().encodeToString(
+                    (ep.user() + ":" + ep.password()).getBytes(StandardCharsets.UTF_8));
+            reqBuilder.header("Authorization", "Basic " + auth);
+        }
+    }
+
+    private CameraDayNightDto buildDayNightDto(JsonNode config, JsonNode sensors) {
+        String forceMode = config.path("force_mode").asText("").trim().toLowerCase(Locale.ROOT);
+        String configuredMode;
+        if ("day".equals(forceMode) || "night".equals(forceMode)) {
+            configuredMode = forceMode;
+        } else {
+            configuredMode = "auto";
+        }
+
+        int nightThreshold = config.path("night_threshold").asInt(15);
+        int dayThreshold = config.path("day_threshold").asInt(30);
+
+        String currentMode = null;
+        Integer currentBrightness = null;
+        if (sensors != null && !sensors.isMissingNode()) {
+            String sensorMode = sensors.path("mode").asText("").trim().toLowerCase(Locale.ROOT);
+            if (!sensorMode.isEmpty()) {
+                currentMode = sensorMode;
+            }
+            JsonNode brightnessNode = sensors.get("daynight_brightness");
+            if (brightnessNode != null && brightnessNode.isNumber()) {
+                currentBrightness = brightnessNode.asInt();
+            }
+        }
+
+        return CameraDayNightDto.builder()
+                .mode(configuredMode)
+                .nightThreshold(nightThreshold)
+                .dayThreshold(dayThreshold)
+                .currentMode(currentMode)
+                .currentBrightness(currentBrightness)
+                .online(true)
+                .build();
     }
 }
 

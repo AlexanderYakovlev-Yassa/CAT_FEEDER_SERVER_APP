@@ -13,6 +13,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightDto;
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightUpdateDto;
 import pl.torun.alex.feeder.feeder_server.dto.RecordingDayDto;
 import pl.torun.alex.feeder.feeder_server.dto.SegmentInfoDto;
 import pl.torun.alex.feeder.feeder_server.service.CameraService;
@@ -338,6 +340,35 @@ public class CameraStreamController {
         }
         cameraStreamService.updateDetectionZones(name, zonesJson);
         return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Returns current day/night (night vision) mode, thresholds, and live brightness reading.
+     */
+    @GetMapping("/{name}/daynight")
+    @PreAuthorize("hasAuthority('read-schedule')")
+    public ResponseEntity<CameraDayNightDto> getDayNight(
+            @PathVariable String name,
+            @AuthenticationPrincipal String username) {
+        if (!cameraService.hasAccess(name, username)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        return ResponseEntity.ok(cameraStreamService.getCameraDayNight(name));
+    }
+
+    /**
+     * Updates day/night (night vision) mode (auto/day/night) and optional auto thresholds on the camera.
+     */
+    @PutMapping("/{name}/daynight")
+    @PreAuthorize("hasAuthority('manage-schedule')")
+    public ResponseEntity<CameraDayNightDto> updateDayNight(
+            @PathVariable String name,
+            @RequestBody CameraDayNightUpdateDto request,
+            @AuthenticationPrincipal String username) {
+        if (!cameraService.hasAccess(name, username)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        return ResponseEntity.ok(cameraStreamService.updateCameraDayNight(name, request));
     }
 
     // -------------------------------------------------------------------------

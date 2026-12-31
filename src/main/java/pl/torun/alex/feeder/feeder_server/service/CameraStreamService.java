@@ -1,5 +1,7 @@
 package pl.torun.alex.feeder.feeder_server.service;
 
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightDto;
+import pl.torun.alex.feeder.feeder_server.dto.CameraDayNightUpdateDto;
 import pl.torun.alex.feeder.feeder_server.dto.RecordingDayDto;
 import pl.torun.alex.feeder.feeder_server.dto.SegmentInfoDto;
 
@@ -88,5 +90,15 @@ public interface CameraStreamService {
      * Updates detection zones for the camera and notifies listeners via MQTT.
      */
     void updateDetectionZones(String cameraName, String zonesJson);
+
+    /**
+     * Fetches the current day/night (night vision) configuration and live brightness sensor reading from the camera.
+     */
+    CameraDayNightDto getCameraDayNight(String cameraName);
+
+    /**
+     * Updates the camera's day/night mode ({@code auto}/{@code day}/{@code night}) and optional auto thresholds.
+     */
+    CameraDayNightDto updateCameraDayNight(String cameraName, CameraDayNightUpdateDto request);
 }
 
